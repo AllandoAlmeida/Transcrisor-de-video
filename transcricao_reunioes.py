@@ -1,387 +1,394 @@
-import os
-import wave
+"""
+Transcrição ao vivo do que está tocando/sendo falado AGORA, em dois modos:
+
+  --modo reuniao (padrão)  Reunião online (Meet, Zoom, Teams, Discord...).
+        Captura DUAS fontes separadas e as identifica:
+          Microfone            -> sua voz               (rótulo "Você")
+          Áudio do computador  -> quem fala na reunião  (rótulo "Participantes")
+
+  --modo aula              Aula ou vídeo que você está assistindo (online ou no PC).
+        Captura SÓ o áudio do computador, sem microfone e sem rótulos.
+
+Tudo é detectado automaticamente a partir dos dispositivos padrão do Windows.
+Não é preciso descobrir IDs. Se quiser forçar algum, use --mic / --loopback.
+
+Uso básico:
+    python transcricao_reunioes.py                 # reunião
+    python transcricao_reunioes.py --modo aula     # aula / vídeo
+    (Ctrl+C para encerrar)
+
+Dica: o ponto de entrada mais fácil é `python transcrever.py` (menu).
+"""
+
+from __future__ import annotations
+
+import argparse
 import datetime
-import numpy as np
-import pyaudiowpatch as pyaudio
-import speech_recognition as sr
+import queue
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import dispositivos as disp
+from transcritor import (
+    ErroTranscricao,
+    HistoricoNivel,
+    Segmentador,
+    criar_motor,
+    eh_eco_por_nivel,
+    para_mono_float,
+    reamostrar,
+    textos_parecidos,
+)
+
+BASE = Path(__file__).resolve().parent
+PASTA_TRANSCRICAO = BASE / "transcrição"
 
 
-PASTA_TRANSCRICAO = "transcrição"
-os.makedirs(PASTA_TRANSCRICAO, exist_ok=True)
+# --------------------------------------------------------------------------
+# Uma thread por fonte: transforma blocos de áudio em trechos de fala
+# --------------------------------------------------------------------------
+class ProcessadorFonte(threading.Thread):
+    def __init__(self, captura, rotulo, fila_trechos, inicio, limiar_db, historico=None):
+        super().__init__(daemon=True, name=f"fonte-{rotulo or captura.rotulo}")
+        self.captura = captura
+        self.rotulo = rotulo
+        self.fila_trechos = fila_trechos
+        self.inicio = inicio
+        self.historico = historico  # volume ao longo do tempo (usado contra eco)
+        # Trechos mais curtos que no modo arquivo: o texto aparece mais rápido e,
+        # numa aula (fala quase sem pausas), o corte cai entre palavras.
+        self.seg = Segmentador(
+            captura.taxa,
+            limiar_min_db=limiar_db,
+            duracao_suave=8.0,
+            duracao_max=15.0,
+            silencio_fim_curto=0.25,
+        )
+        self._parar = threading.Event()
 
-MIC_DEVICE_INDEX = 1
-LOOPBACK_DEVICE_INDEX = 19
-CHUNK = 1024
+    def parar(self):
+        self._parar.set()
 
+    def _emitir(self, trechos):
+        for t in trechos:
+            quando = self.inicio + datetime.timedelta(seconds=t.t_inicio)
+            self.fila_trechos.put((self.rotulo, quando, t))
 
-def abrir_stream(pa, device_index):
-    info = pa.get_device_info_by_index(device_index)
-
-    channels = int(info["maxInputChannels"])
-    rate = int(info["defaultSampleRate"])
-
-    if channels <= 0:
-        raise RuntimeError(f"Dispositivo inválido para entrada: {info['name']}")
-
-    stream = pa.open(
-        format=pyaudio.paInt16,
-        channels=channels,
-        rate=rate,
-        input=True,
-        input_device_index=device_index,
-        frames_per_buffer=CHUNK,
-    )
-
-    return stream, rate, channels, info["name"]
-
-
-def bytes_para_mono(audio_bytes, channels):
-    audio = np.frombuffer(audio_bytes, dtype=np.int16)
-
-    resto = len(audio) % channels
-    if resto:
-        audio = audio[:-resto]
-
-    audio = audio.reshape(-1, channels)
-    mono = audio.mean(axis=1)
-
-    return mono.astype(np.float32)
-
-
-def reamostrar(audio, taxa_origem, taxa_destino):
-    if taxa_origem == taxa_destino:
-        return audio
-
-    duracao = len(audio) / taxa_origem
-    x_old = np.linspace(0, duracao, len(audio), endpoint=False)
-    x_new = np.linspace(0, duracao, int(duracao * taxa_destino), endpoint=False)
-
-    return np.interp(x_new, x_old, audio).astype(np.float32)
-
-
-def capturar_audio_completo(caminho_audio, duracao=10):
-    pa = pyaudio.PyAudio()
-
-    mic_stream = None
-    pc_stream = None
-
-    try:
-        mic_stream, mic_rate, mic_channels, mic_name = abrir_stream(pa, MIC_DEVICE_INDEX)
-        pc_stream, pc_rate, pc_channels, pc_name = abrir_stream(pa, LOOPBACK_DEVICE_INDEX)
-
-        print(f"\nCapturando tudo por {duracao} segundos...")
-        print(f"🎤 Microfone: {mic_name} | {mic_rate} Hz | {mic_channels} canal(is)")
-        print(f"🔊 PC Loopback: {pc_name} | {pc_rate} Hz | {pc_channels} canal(is)")
-
-        mic_frames = []
-        pc_frames = []
-
-        total_chunks = int(max(mic_rate, pc_rate) / CHUNK * duracao)
-
-        for _ in range(total_chunks):
+    def run(self):
+        fila = self.captura.fila
+        ultimo = time.monotonic()
+        while True:
             try:
-                
-                mic_frames.append(mic_stream.read(CHUNK, exception_on_overflow=False))
-                pc_frames.append(pc_stream.read(CHUNK, exception_on_overflow=False))
-            except KeyboardInterrupt:
-                print("\nInterrupção solicitada durante a captura.")
-                raise    
-
-        mic_audio = bytes_para_mono(b"".join(mic_frames), mic_channels)
-        pc_audio = bytes_para_mono(b"".join(pc_frames), pc_channels)
-
-        taxa_final = pc_rate
-        mic_audio = reamostrar(mic_audio, mic_rate, taxa_final)
-
-        tamanho = min(len(mic_audio), len(pc_audio))
-        mic_audio = mic_audio[:tamanho]
-        pc_audio = pc_audio[:tamanho]
-
-        mix = (mic_audio * 0.8) + (pc_audio * 0.8)
-
-        pico = np.max(np.abs(mix))
-        if pico > 32767:
-            mix = mix / pico * 32767
-
-        mix = mix.astype(np.int16)
-
-        with wave.open(caminho_audio, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(pa.get_sample_size(pyaudio.paInt16))
-            wf.setframerate(taxa_final)
-            wf.writeframes(mix.tobytes())
-
-        print(f"Áudio salvo: {caminho_audio}")
-
-    finally:
-        if mic_stream:
-            mic_stream.stop_stream()
-            mic_stream.close()
-
-        if pc_stream:
-            pc_stream.stop_stream()
-            pc_stream.close()
-
-        pa.terminate()
+                dados = fila.get(timeout=0.2)
+            except queue.Empty:
+                if self._parar.is_set():
+                    break
+                # Sem dados (ex.: loopback mudo): o tempo continua passando,
+                # então uma fala em andamento precisa poder terminar.
+                agora = time.monotonic()
+                if self.historico is not None:
+                    self.historico.silencio(agora - ultimo)
+                self._emitir(self.seg.silencio(agora - ultimo))
+                ultimo = agora
+                continue
+            ultimo = time.monotonic()
+            bloco = para_mono_float(dados, self.captura.canais)
+            if self.historico is not None:
+                self.historico.alimentar(bloco)
+            self._emitir(self.seg.alimentar(bloco))
+        self._emitir(self.seg.finalizar())
 
 
-def transcrever_audio(caminho_audio):
-    r = sr.Recognizer()
+# --------------------------------------------------------------------------
+# Thread de transcrição: consome trechos, chama o motor e grava o arquivo
+# --------------------------------------------------------------------------
+class Transcritor(threading.Thread):
+    def __init__(self, motor, fila_trechos, arquivo, rotulo_mic, filtrar_eco, historico_sistema=None):
+        super().__init__(daemon=True, name="transcritor")
+        self.motor = motor
+        self.fila = fila_trechos
+        self.arquivo = arquivo
+        self.rotulo_mic = rotulo_mic
+        self.filtrar_eco = filtrar_eco
+        self.historico_sistema = historico_sistema
+        self.total = 0
+        self.falhas = 0
+        self.ecos = 0
+        self._outros_recentes: deque = deque(maxlen=20)
 
-    with sr.AudioFile(caminho_audio) as source:
-        audio = r.record(source)
+    def run(self):
+        while True:
+            item = self.fila.get()
+            if item is None:
+                break
+            rotulo, quando, trecho = item
+
+            # Eco: o microfone só está ouvindo as caixas de som. Detectado pelo formato
+            # do volume (independe do idioma e da ordem) ANTES de gastar uma transcrição.
+            if (
+                self.rotulo_mic is not None
+                and rotulo == self.rotulo_mic
+                and self.filtrar_eco
+                and self.historico_sistema is not None
+                and eh_eco_por_nivel(trecho, self.historico_sistema)
+            ):
+                self.ecos += 1
+                continue
+
+            try:
+                audio16 = reamostrar(trecho.audio, trecho.taxa)
+                texto = self.motor.transcrever(audio16)
+            except ErroTranscricao as e:
+                self.falhas += 1
+                texto = f"[trecho não transcrito - falha de rede/serviço: {e}]"
+            except Exception as e:  # nunca derrubar a reunião por um trecho ruim
+                self.falhas += 1
+                texto = f"[trecho não transcrito - erro inesperado: {e}]"
+
+            if not texto:
+                continue  # silêncio, ruído ou fala ininteligível: não polui o arquivo
+
+            if self.rotulo_mic is None or rotulo != self.rotulo_mic:
+                self._outros_recentes.append((quando, texto))
+            elif self.filtrar_eco and self._eh_eco(quando, texto):
+                self.ecos += 1
+                continue
+
+            prefixo = f"{rotulo}: " if rotulo else ""
+            linha = f"[{quando.strftime('%H:%M:%S')}] {prefixo}{texto}"
+            print(linha, flush=True)
+            try:
+                self.arquivo.write(linha + "\n")
+                self.arquivo.flush()
+            except ValueError:  # arquivo já fechado (usuário descartou as pendências)
+                break
+            self.total += 1
+
+    def _eh_eco(self, quando, texto) -> bool:
+        """Microfone captando as caixas de som: repete o que os participantes disseram."""
+        for t, outro in self._outros_recentes:
+            if abs((quando - t).total_seconds()) < 20 and textos_parecidos(texto, outro):
+                return True
+        return False
+
+
+# --------------------------------------------------------------------------
+# Seleção de dispositivos
+# --------------------------------------------------------------------------
+def perguntar_dispositivo(titulo, opcoes, padrao):
+    print(f"\n{titulo}")
+    for info in opcoes:
+        marca = "*" if padrao and info["index"] == padrao["index"] else " "
+        print(f"  {marca} ID {info['index']:3d} | {info['name']}")
+    resposta = input("  ID desejado (Enter = o marcado com *): ").strip()
+    if not resposta:
+        return padrao
+    return disp.resolver_por_id(opcoes, resposta)
+
+
+def selecionar_dispositivos(pa, args):
+    mic = loop = None
+    grupos = disp.listar_wasapi(pa) if args.escolher else None
+
+    if not args.sem_microfone:
+        padrao = disp.padrao_microfone(pa)
+        if args.mic:
+            mic = disp.resolver(pa, args.mic, "mic")
+        elif args.escolher:
+            mic = perguntar_dispositivo("Microfones:", grupos["entradas"], padrao)
+        else:
+            mic = padrao
+        if mic is None:
+            raise RuntimeError(
+                "Nenhum microfone encontrado. Conecte um ou use --sem-microfone."
+            )
+
+    if not args.sem_sistema:
+        padrao = disp.padrao_loopback(pa)
+        if args.loopback:
+            loop = disp.resolver(pa, args.loopback, "loopback")
+        elif args.escolher:
+            loop = perguntar_dispositivo("Áudio do sistema (loopback):", grupos["loopbacks"], padrao)
+        else:
+            loop = padrao
+        if loop is None:
+            raise RuntimeError(
+                "Nenhum dispositivo de loopback encontrado. Confirme que há uma saída "
+                "de som ativa no Windows ou use --sem-sistema."
+            )
+
+    if mic is None and loop is None:
+        raise RuntimeError("Nada para capturar: --sem-microfone e --sem-sistema juntos.")
+    return mic, loop
+
+
+# --------------------------------------------------------------------------
+# Encerramento (tolera Ctrl+C repetido: o arquivo é SEMPRE fechado)
+# --------------------------------------------------------------------------
+def _tentar(passo):
+    try:
+        passo()
+    except KeyboardInterrupt:
+        print("(Ctrl+C novamente: pulando a espera)")
+    except Exception as e:  # um erro ao fechar não pode impedir os passos seguintes
+        print(f"(aviso ao encerrar: {e})")
+
+
+def encerrar(capturas, processadores, transcritor, fila, arquivo, caminho, pa):
+    for cap in capturas:
+        _tentar(cap.parar)
+    for p in processadores:
+        _tentar(p.parar)
+    for p in processadores:
+        _tentar(lambda p=p: p.join(timeout=5) if p.is_alive() else None)
+    if transcritor is not None and transcritor.is_alive():
+        pendentes = fila.qsize()
+        if pendentes:
+            print(f"Finalizando {pendentes} trecho(s) pendente(s)... (Ctrl+C para descartar)")
+        _tentar(lambda: fila.put(None))
+        _tentar(transcritor.join)
+    if arquivo is not None:
+        _tentar(arquivo.close)
+        if transcritor is None:  # falhou antes de começar: não deixa .txt vazio
+            _tentar(lambda: caminho.unlink(missing_ok=True))
+    _tentar(pa.terminate)
+
+
+# --------------------------------------------------------------------------
+# Programa principal
+# --------------------------------------------------------------------------
+def criar_parser():
+    p = argparse.ArgumentParser(description="Transcrição de reuniões online em tempo real.")
+    p.add_argument("--modo", choices=["reuniao", "aula"], default="reuniao",
+                   help="reuniao = microfone + áudio do computador (rotulados); "
+                        "aula = só o áudio do computador, sem rótulos (vídeos e aulas)")
+    p.add_argument("--idioma", default="pt-BR", help="Idioma da fala (padrão: pt-BR)")
+    p.add_argument("--motor", choices=["google", "whisper"], default="google",
+                   help="google = online e gratuito; whisper = local/offline, mais preciso")
+    p.add_argument("--modelo-whisper", default="small",
+                   help="tiny, base, small, medium, large-v3 (padrão: small)")
+    p.add_argument("--mic", help="ID ou parte do nome do microfone (padrão: o do Windows)")
+    p.add_argument("--loopback", help="ID ou parte do nome da saída de som a capturar")
+    p.add_argument("--escolher", action="store_true", help="Escolher os dispositivos num menu")
+    p.add_argument("--sem-microfone", action="store_true", help="Capturar só o áudio do computador")
+    p.add_argument("--sem-sistema", action="store_true", help="Capturar só o microfone")
+    p.add_argument("--nome-voce", default="Você", help="Rótulo para o microfone")
+    p.add_argument("--nome-outros", default="Participantes", help="Rótulo para o áudio do computador")
+    p.add_argument("--limiar-db", type=float, default=-48.0,
+                   help="Volume mínimo (dBFS) para considerar fala. Suba (ex.: -40) se pegar "
+                        "ruído; desça (ex.: -55) se perder falas baixas")
+    p.add_argument("--sem-filtro-eco", action="store_true",
+                   help="Não descartar falas do microfone que repetem o áudio do computador")
+    p.add_argument("--saida", help="Caminho do .txt de saída (padrão: transcrição/Transcricao_<data>.txt)")
+    return p
+
+
+def main(argv=None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    args = criar_parser().parse_args(argv)
+    if args.modo == "aula":
+        args.sem_microfone = True  # em aula/vídeo você não fala: o microfone só atrapalharia
+        args.nome_outros = ""
 
     try:
-        return r.recognize_google(audio, language="pt-BR")
-    except sr.UnknownValueError:
-        return "[Fala não reconhecida]"
-    except sr.RequestError as e:
-        return f"[Erro na requisição: {e}]"
+        disp.exigir_pyaudio()
+        motor = criar_motor(args.motor, args.idioma, args.modelo_whisper)
+    except RuntimeError as e:
+        print(f"Erro: {e}")
+        return 1
 
-
-def transcrever_reuniao(intervalo=10):
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-
-    nome_arquivo = f"Transcricao_{timestamp}.txt"
-
-    caminho_transcricao = os.path.join(
-        PASTA_TRANSCRICAO,
-        nome_arquivo
+    PASTA_TRANSCRICAO.mkdir(parents=True, exist_ok=True)
+    caminho = (
+        Path(args.saida)
+        if args.saida
+        else PASTA_TRANSCRICAO / f"Transcricao_{datetime.datetime.now():%Y-%m-%d_%H-%M-%S}.txt"
     )
 
-    print(f"Transcrição será salva em: {caminho_transcricao}")
-    print(f"🎤 Microfone ID: {MIC_DEVICE_INDEX}")
-    print(f"🔊 Loopback ID: {LOOPBACK_DEVICE_INDEX}")
+    pa = disp.pyaudio.PyAudio()
+    capturas, processadores = [], []
+    transcritor = None
+    arquivo = None
+    fila_trechos: queue.Queue = queue.Queue()
+    try:
+        mic, loop = selecionar_dispositivos(pa, args)
 
-    with open(caminho_transcricao, "w", encoding="utf-8") as arquivo:
-        try:
-            while True:
-                caminho_temp = "temp_audio.wav"
+        inicio = datetime.datetime.now()
+        arquivo = open(caminho, "w", encoding="utf-8")
 
-                capturar_audio_completo(caminho_temp, duracao=intervalo)
+        fontes = []
+        if mic is not None:
+            fontes.append((mic, args.nome_voce, "microfone"))
+        if loop is not None:
+            fontes.append((loop, args.nome_outros, "áudio do computador"))
 
-                tempo = datetime.datetime.now().strftime("%H:%M:%S")
-                texto = transcrever_audio(caminho_temp)
+        historico_sistema = None
+        for info, rotulo, tipo in fontes:
+            cap = disp.Captura(pa, info, tipo)
+            cap.iniciar()
+            capturas.append(cap)
+            historico = None
+            if tipo == "áudio do computador" and mic is not None and not args.sem_filtro_eco:
+                historico = historico_sistema = HistoricoNivel(cap.taxa)
+            processadores.append(
+                ProcessadorFonte(cap, rotulo, fila_trechos, inicio, args.limiar_db, historico)
+            )
+            nome_fonte = rotulo or "Áudio do PC"
+            print(f"  {nome_fonte:15s} <- {cap.nome} ({cap.taxa} Hz, {cap.canais} canal(is))")
 
-                print(f"[{tempo}] {texto}")
-                arquivo.write(f"[{tempo}] {texto}\n")
-                arquivo.flush()
+        arquivo.write(
+            f"# Transcrição iniciada em {inicio:%d/%m/%Y %H:%M:%S} | motor: {motor.nome} | "
+            f"idioma: {args.idioma}\n"
+        )
+        transcritor = Transcritor(
+            motor, fila_trechos, arquivo,
+            args.nome_voce if mic is not None else None,
+            not args.sem_filtro_eco, historico_sistema,
+        )
+        transcritor.start()
+        for p in processadores:
+            p.start()
 
-                if os.path.exists(caminho_temp):
-                    os.remove(caminho_temp)
+        print(f"\nTranscrevendo... salvando em: {caminho}")
+        if args.modo == "aula":
+            print("Modo aula: só o áudio do computador. Dê o play no vídeo/aula.")
+        elif mic is not None and loop is not None:
+            print("Dica: use fones de ouvido para o microfone não captar as caixas de som.")
+        print("Pressione Ctrl+C para encerrar.\n")
 
-        except KeyboardInterrupt:
-            print("\nTranscrição finalizada por solicitação do usuário.")
+        avisou = False
+        while True:
+            time.sleep(0.5)
+            if not all(p.is_alive() for p in processadores) or not transcritor.is_alive():
+                print("Erro interno: uma das threads parou. Encerrando.")
+                break
+            if not avisou and (datetime.datetime.now() - inicio).total_seconds() > 10:
+                avisou = True
+                for cap in capturas:
+                    if cap.blocos == 0 and cap.rotulo == "microfone":
+                        print("AVISO: o microfone não está entregando áudio. Verifique as "
+                              "permissões do Windows ou escolha outro com --escolher.")
+                    elif cap.blocos == 0:
+                        print("Obs.: nenhum áudio tocou no computador ainda "
+                              "(normal se a reunião não começou).")
+
+    except KeyboardInterrupt:
+        print("\nEncerrando...")
+    except RuntimeError as e:
+        print(f"\nErro: {e}")
+        return 1
+    finally:
+        encerrar(capturas, processadores, transcritor, fila_trechos, arquivo, caminho, pa)
+
+    if transcritor is not None:
+        extra = f", {transcritor.ecos} eco(s) descartado(s)" if transcritor.ecos else ""
+        print(f"\nConcluído: {transcritor.total} fala(s) transcrita(s), "
+              f"{transcritor.falhas} falha(s){extra}. Arquivo: {caminho}")
+    return 0
 
 
 if __name__ == "__main__":
-    transcrever_reuniao(intervalo=10)
-    
-""" import os
-import wave
-import datetime
-import numpy as np
-import pyaudiowpatch as pyaudio
-import speech_recognition as sr
-
-
-PASTA_TRANSCRICAO = "transcrição"
-os.makedirs(PASTA_TRANSCRICAO, exist_ok=True)
-
-MIC_DEVICE_INDEX = 1
-LOOPBACK_DEVICE_INDEX = 14
-CHUNK = 1024
-
-
-def abrir_stream_microfone(pa, device_index):
-    info = pa.get_device_info_by_index(device_index)
-
-    channels = int(info["maxInputChannels"])
-    rate = int(info["defaultSampleRate"])
-
-    if channels <= 0:
-        raise RuntimeError(f"Dispositivo inválido para microfone: {info['name']}")
-
-    stream = pa.open(
-        format=pyaudio.paInt16,
-        channels=channels,
-        rate=rate,
-        input=True,
-        input_device_index=device_index,
-        frames_per_buffer=CHUNK,
-    )
-
-    return stream, rate, channels, info["name"]
-
-
-def abrir_stream_loopback(pa, device_index):
-    info = pa.get_device_info_by_index(device_index)
-
-    channels = int(info["maxInputChannels"])
-    rate = int(info["defaultSampleRate"])
-
-    if channels <= 0:
-        raise RuntimeError(
-            f"Dispositivo inválido para loopback: {info['name']}. "
-            "Escolha um dispositivo que tenha '(loopback)' no nome."
-        )
-
-    stream = pa.open(
-        format=pyaudio.paInt16,
-        channels=channels,
-        rate=rate,
-        input=True,
-        input_device_index=device_index,
-        frames_per_buffer=CHUNK,
-    )
-
-    return stream, rate, channels, info["name"]
-
-def bytes_para_mono(audio_bytes, channels):
-    audio = np.frombuffer(audio_bytes, dtype=np.int16)
-
-    resto = len(audio) % channels
-    if resto:
-        audio = audio[:-resto]
-
-    audio = audio.reshape(-1, channels)
-    mono = audio.mean(axis=1)
-
-    return mono.astype(np.float32)
-
-
-def reamostrar(audio, taxa_origem, taxa_destino):
-    if taxa_origem == taxa_destino:
-        return audio
-
-    duracao = len(audio) / taxa_origem
-    x_old = np.linspace(0, duracao, len(audio), endpoint=False)
-    x_new = np.linspace(0, duracao, int(duracao * taxa_destino), endpoint=False)
-
-    return np.interp(x_new, x_old, audio).astype(np.float32)
-
-
-def capturar_audio_completo(caminho_audio, duracao=10):
-    pa = pyaudio.PyAudio()
-
-    mic_stream = None
-    pc_stream = None
-
-    try:
-        mic_stream, mic_rate, mic_channels, mic_name = abrir_stream_microfone(
-            pa,
-            MIC_DEVICE_INDEX
-        )
-
-        pc_stream, pc_rate, pc_channels, pc_name = abrir_stream_loopback(
-            pa,
-            LOOPBACK_DEVICE_INDEX
-        )
-
-        print(f"\nCapturando tudo por {duracao} segundos...")
-        print(f"🎤 Microfone: {mic_name} | {mic_rate} Hz | {mic_channels} canal(is)")
-        print(f"🔊 PC Loopback: {pc_name} | {pc_rate} Hz | {pc_channels} canal(is)")
-
-        mic_frames = []
-        pc_frames = []
-
-        taxa_base = max(mic_rate, pc_rate)
-        total_chunks = int(taxa_base / CHUNK * duracao)
-
-        for _ in range(total_chunks):
-            mic_frames.append(
-                mic_stream.read(CHUNK, exception_on_overflow=False)
-            )
-
-            pc_frames.append(
-                pc_stream.read(CHUNK, exception_on_overflow=False)
-            )
-
-        mic_audio = bytes_para_mono(b"".join(mic_frames), mic_channels)
-        pc_audio = bytes_para_mono(b"".join(pc_frames), pc_channels)
-
-        taxa_final = pc_rate
-        mic_audio = reamostrar(mic_audio, mic_rate, taxa_final)
-
-        tamanho = min(len(mic_audio), len(pc_audio))
-        mic_audio = mic_audio[:tamanho]
-        pc_audio = pc_audio[:tamanho]
-
-        mix = (mic_audio * 0.8) + (pc_audio * 0.8)
-
-        pico = np.max(np.abs(mix))
-        if pico > 32767:
-            mix = mix / pico * 32767
-
-        mix = mix.astype(np.int16)
-
-        with wave.open(caminho_audio, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(pa.get_sample_size(pyaudio.paInt16))
-            wf.setframerate(taxa_final)
-            wf.writeframes(mix.tobytes())
-
-        print(f"Áudio salvo: {caminho_audio}")
-
-    finally:
-        if mic_stream:
-            mic_stream.stop_stream()
-            mic_stream.close()
-
-        if pc_stream:
-            pc_stream.stop_stream()
-            pc_stream.close()
-
-        pa.terminate()
-
-
-def transcrever_audio(caminho_audio):
-    r = sr.Recognizer()
-
-    with sr.AudioFile(caminho_audio) as source:
-        audio = r.record(source)
-
-    try:
-        return r.recognize_google(audio, language="pt-BR")
-    except sr.UnknownValueError:
-        return "[Fala não reconhecida]"
-    except sr.RequestError as e:
-        return f"[Erro na requisição: {e}]"
-
-
-def transcrever_reuniao(intervalo=10):
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    nome_arquivo = f"Transcricao_{timestamp}.txt"
-
-    caminho_transcricao = os.path.join(PASTA_TRANSCRICAO, nome_arquivo)
-
-    print(f"Transcrição será salva em: {caminho_transcricao}")
-    print(f"🎤 Microfone ID: {MIC_DEVICE_INDEX}")
-    print(f"🔊 Loopback ID: {LOOPBACK_DEVICE_INDEX}")
-
-    with open(caminho_transcricao, "w", encoding="utf-8") as arquivo:
-        try:
-            while True:
-                caminho_temp = "temp_audio.wav"
-
-                capturar_audio_completo(caminho_temp, duracao=intervalo)
-
-                tempo = datetime.datetime.now().strftime("%H:%M:%S")
-                texto = transcrever_audio(caminho_temp)
-
-                print(f"[{tempo}] {texto}")
-                arquivo.write(f"[{tempo}] {texto}\n")
-                arquivo.flush()
-
-                if os.path.exists(caminho_temp):
-                    os.remove(caminho_temp)
-
-        except KeyboardInterrupt:
-            print("\nTranscrição finalizada por solicitação do usuário.")
-
-            if os.path.exists("temp_audio.wav"):
-                os.remove("temp_audio.wav")
-
-
-if __name__ == "__main__":
-    transcrever_reuniao(intervalo=10) """
+    sys.exit(main())

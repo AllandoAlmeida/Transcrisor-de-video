@@ -1,15 +1,18 @@
-venv
-audio_extraído
-transcrição
-video_transcrição
-
-# Arquivos locais de mídia e pacotes
-*.wav
-*.mp4
-*.zip
-
-# Ambiente Python e arquivos privados
-.venv/
+# Ambientes virtuais e cache
 venv/
+.venv/
 __pycache__/
 .env
+
+# Pastas de trabalho (conteúdo pessoal e pesado: não enviar ao Git)
+video_transcrição/
+audio_extraído/
+transcrição/
+
+# Mídia e arquivos temporários
+*.wav
+*.mp3
+*.mp4
+*.mkv
+*.mov
+*.zip

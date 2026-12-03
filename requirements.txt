@@ -1,15 +1,16 @@
-audioop-lts==0.2.2
-certifi==2026.5.20
-cffi==2.0.0
-charset-normalizer==3.4.7
-idna==3.18
-numpy==2.4.6
-pycparser==3.0
-requests==2.34.2
-sounddevice==0.5.5
-soundfile==0.14.0
-SpeechRecognition==3.16.1
-standard-aifc==3.13.0
-standard-chunk==3.13.0
-typing_extensions==4.15.0
-urllib3==2.7.0
+# --- Necessárias em todos os sistemas ---
+numpy>=1.26
+SpeechRecognition>=3.10
+imageio-ffmpeg>=0.5        # traz o ffmpeg embutido (extração de áudio dos vídeos)
+yt-dlp                     # baixa o áudio de aulas online a partir do link (mantenha atualizado)
+
+# --- Somente Windows: captura do áudio do computador (WASAPI loopback) ---
+PyAudioWPatch>=0.2.12; sys_platform == "win32"
+
+# --- Python 3.13+ removeu módulos que o SpeechRecognition usa ---
+audioop-lts>=0.2.1; python_version >= "3.13"
+standard-aifc; python_version >= "3.13"
+standard-chunk; python_version >= "3.13"
+
+# --- Opcional: motor Whisper local/offline (--motor whisper) ---
+# faster-whisper
